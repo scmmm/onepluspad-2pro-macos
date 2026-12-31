@@ -3607,21 +3607,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     const bool sample = full && (!refresh || thumb);
     const uint64_t width = fVideo.v_width, height = fVideo.v_height;
     bool aborted = false;
-    unsigned workerCount = __atomic_load_n(&gCopyThreads, __ATOMIC_ACQUIRE);
-    if (workerCount < 1 || workerCount > 6)
-        workerCount = 4;
+    const unsigned workerCount = __atomic_load_n(&gCopyThreads, __ATOMIC_ACQUIRE);
+    Rect bandRects[gopcopy::kMaxBands] = {};
+    const unsigned bandCount = gopcopy::buildBands(plan, workerCount, bandRects);
     BandJob shared = {this, &baseRows, &cursorRows, haveBase, haveCursor, &o, &onPanel, &job, nullptr, 0};
-    Band bands[16] = {};
-    unsigned bandCount = 0;
-    for (unsigned i = 0; i < plan.count && bandCount < 16; i++) {
-        const Rect &r = plan.rect[i];
-        const unsigned count = gopcopy::sliceCount(r.y, static_cast<int32_t>(r.bottom()), workerCount);
-        for (unsigned j = 0; j < count && bandCount < 16; j++) {
-            const gopcopy::RowSlice slice = gopcopy::sliceAt(r.y, static_cast<int32_t>(r.bottom()), workerCount, j);
-            bands[bandCount].shared = &shared;
-            bands[bandCount].rect = {r.x, slice.y0, r.w, slice.y1 - slice.y0};
-            ++bandCount;
-        }
+    Band bands[gopcopy::kMaxBands] = {};
+    for (unsigned i = 0; i < bandCount; i++) {
+        bands[i].shared = &shared;
+        bands[i].rect = bandRects[i];
     }
     IOLock *bandLock = shared.doneLock = bandCount > 1 ? IOLockAlloc() : nullptr;
     for (unsigned i = 1; i < bandCount; i++) {

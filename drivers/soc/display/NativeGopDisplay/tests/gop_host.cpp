@@ -344,6 +344,63 @@ static void testParallelRows()
       joinedLit += (p & 0x00ffffffu) != 0;
     }
   CHECK(joinedSamples != 0 && joinedLit * 2 >= joinedSamples);
+
+  // A damage plan with a frame rectangle and two apart cursor rectangles has 3 rectangles; with 6 copy workers
+  // that produces 18 bands. All 18 bands must be emitted so the tail of plan.rect[2] is not dropped.
+  constexpr uint32_t dw = 120, dh = 120;
+  TestSurface prevBase, nextBase, dot;
+  prevBase.make(dw, dh, kFormatBGRA, 0);
+  nextBase.make(dw, dh, kFormatBGRA, 0);
+  dot.make(12, 12, kFormatBGRA, 0);
+  for (uint32_t y = 0; y < dh; y++)
+    for (uint32_t x = 0; x < dw; x++)
+      *prevBase.word(x, y) = *nextBase.word(x, y) = 0xff102030u;
+  const Rect dirtyRect = {0, 0, 12, 12};
+  for (int32_t y = dirtyRect.y; y < dirtyRect.bottom(); y++)
+    for (int32_t x = dirtyRect.x; x < dirtyRect.right(); x++)
+      *nextBase.word(uint32_t(x), uint32_t(y)) = 0xff4080c0u;
+  for (uint32_t y = 0; y < dot.height; y++)
+    for (uint32_t x = 0; x < dot.width; x++)
+      *dot.word(x, y) = 0xffffffffu;
+  Overlay prevCursor{true, 0, 100, {0, 0, 12, 12}, 0, 0};
+  Overlay nextCursor{true, 100, 100, {0, 0, 12, 12}, 0, 0};
+  const Rect panelWhole = panelRect(dw, dh);
+  const Rect prevCursorOn = overlayOnPanel(prevCursor, dw, dh);
+  const Rect nextCursorOn = overlayOnPanel(nextCursor, dw, dh);
+  PanelState st{};
+  st.current = true;
+  st.cursor = prevCursorOn;
+  Job dmgJob{};
+  dmgJob.kind = Job::kFull;
+  dmgJob.frameAll = false;
+  dmgJob.frameDamage = dirtyRect;
+  dmgJob.overlayChanged = true;
+  dmgJob.base = &nextBase;
+  dmgJob.overlay = &dot;
+  const Plan threeRects = planJob(st, dmgJob, nextCursorOn, panelWhole, true);
+  CHECK(threeRects.damage && threeRects.count == 3);
+  const RowSource prevRows = prevBase.source(), nextRows = nextBase.source(), dotRows = dot.source();
+  std::vector<uint32_t> expected(size_t(dw) * dh), panel(size_t(dw) * dh);
+  std::vector<uint32_t> rowLine(dw);
+  std::vector<uint8_t> rowScratch(dw * 8);
+  for (int32_t y = 0; y < int32_t(dh); y++) {
+    composeRow(panel.data() + size_t(y) * dw, rowScratch.data(), y, 0, int32_t(dw), &prevRows, &dotRows, prevCursor, prevCursorOn, tables);
+    composeRow(expected.data() + size_t(y) * dw, rowScratch.data(), y, 0, int32_t(dw), &nextRows, &dotRows, nextCursor, nextCursorOn, tables);
+  }
+  Rect bands[gopcopy::kMaxBands] = {};
+  const unsigned bandCount = gopcopy::buildBands(threeRects, gopcopy::kMaxWorkers, bands);
+  CHECK(bandCount == 18);
+  for (unsigned b = 0; b < bandCount; b++) {
+    const Rect &r = bands[b];
+    for (int32_t y = r.y; y < r.bottom(); y++) {
+      composeRow(rowLine.data(), rowScratch.data(), y, r.x, int32_t(r.right()), &nextRows, &dotRows, nextCursor, nextCursorOn, tables);
+      memcpy(panel.data() + size_t(y) * dw + size_t(r.x), rowLine.data() + r.x, size_t(r.w) * sizeof(uint32_t));
+    }
+  }
+  CHECK(panel == expected);
+  // Out-of-range worker counts fall back to 4 workers (3 rects * 4 = 12 bands).
+  CHECK(gopcopy::buildBands(threeRects, 0, bands) == 12);
+  CHECK(gopcopy::buildBands(threeRects, gopcopy::kMaxWorkers + 1, bands) == 12);
 }
 
 // The reference: pixel by pixel from the definitions (base converted, black outside it, the glyph blended where it lies).
