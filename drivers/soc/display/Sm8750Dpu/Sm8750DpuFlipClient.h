@@ -32,9 +32,9 @@ enum Sm8750DpuOutputId : uint32_t { kSm8750DpuPanel = 0, kSm8750DpuExternal = 1 
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with Sm8750Dpu's IRQ lock held.
 #define kSm8750DpuVsyncFunction "Sm8750DpuVsync"
 #define kSm8750DpuVsyncVersion 2u
-// The vsync interrupt stays on, and the panel at its rate, for this many frames after the last activity, about a tenth of a second: a
-// film's 24 pictures a second are no still picture, whose long frame (Flipper::still) would hold the next one back.
-constexpr uint32_t kSm8750DpuVsyncOffFrames = 12;
+// The vsync interrupt stays on, and the panel at its rate, for this many frames after the last activity (~28 ms at 144 Hz, ~33 ms at
+// 120 Hz): active animations and scrolling keep resetting the countdown while sparse desktop updates return quickly to Flipper::still.
+constexpr uint32_t kSm8750DpuVsyncOffFrames = 4;
 
 enum Sm8750DpuVsyncOp : uint32_t {
   kSm8750DpuVsyncRegister = 0,   // set/clear primary-IRQ callback and query state

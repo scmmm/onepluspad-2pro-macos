@@ -1218,7 +1218,7 @@ static void testVblankOffDelay()
   CHECK(!r.f.expect());                          // on already, and the frames count anew
   uint32_t frames = 1;
   while (!r.f.frameStarted() && frames < 1000) ++frames;
-  CHECK(frames == kSm8750DpuVsyncOffFrames && r.dpu.regs[avr1] == 1 && r.dpu.regs[avr2] == 1);
+  CHECK(frames == kSm8750DpuVsyncOffFrames && frames == 4 && r.dpu.regs[avr1] == 1 && r.dpu.regs[avr2] == 1);
 }
 
 // No CPU can copy a compressed frame: it is shown without a cursor the pipe does not take. A plain one is refused and copied.
