@@ -1115,9 +1115,10 @@ void Sm8750Bluetooth::pump()
       }
     }
     while (p.rawHave && !(fShim->rxFramer.pos == 0 && fShim->rxAvailable())) {
-      const size_t taken = fShim->forwardRealRx(gStream, p.rawHave, [](const uint8_t *buf, size_t len) -> size_t {
-        return qbt_transport_receive(buf, uint32_t(len));
-      });
+      const size_t taken = fShim->forwardRealRx(
+          gStream, p.rawHave,
+          [](const uint8_t *buf, size_t len) -> size_t { return qbt_transport_receive(buf, uint32_t(len)); },
+          nowUs() / 1000u);
       if (!taken) break;
       memmove(gStream, gStream + taken, p.rawHave - taken);
       portConsumeRaw(p, taken);
@@ -1199,6 +1200,12 @@ bool Sm8750Bluetooth::serializeProperties(OSSerialize *s) const
         {"sm8750-bt-vsc-count", fShim->vscCount},
         {"sm8750-bt-h4-le-pb-fixed", fShim->leAclPbFixed},
         {"sm8750-bt-h4-adv-rand-replayed", fShim->advRandReplayed},
+        {"sm8750-bt-h4-scan-translated", fShim->scanTranslated},
+        {"sm8750-bt-h4-scan-dup-upgraded", fShim->scanDupUpgraded},
+        {"sm8750-bt-h4-scan-coalesced", fShim->scanCoalesced},
+        {"sm8750-bt-h4-scan-periodic-fallbacks", fShim->scanPeriodicFallbacks},
+        {"sm8750-bt-h4-adv-filtered", fShim->advReportsFiltered},
+        {"sm8750-bt-h4-adv-passed", fShim->advReportsPassed},
         {"sm8750-bt-irq-count", __atomic_load_n(&fUartIrq.irqCount, __ATOMIC_RELAXED)},
         {"sm8750-bt-h4-backpressure", gB.port.backpressurePolls},
         {"sm8750-bt-h4-resyncs", framing.resyncs},

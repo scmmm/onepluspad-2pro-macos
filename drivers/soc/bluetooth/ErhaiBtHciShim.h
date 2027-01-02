@@ -115,12 +115,34 @@ struct ErhaiBtHciShim {
   uint64_t leAclPbFixed = 0;
   uint64_t leReadySynth = 0;
 
-  // Sequenced translation for SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01) into standard
-  // BT 5.0 Extended Scan commands (0x2041 + 0x2042) so WCN7860 never sees legacy scan commands
-  // after Extended Advertising is active and respects Num_HCI_Command_Packets == 1.
+  // Sequenced translation for SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01) and MultiCore
+  // (0xfdd0 sub 0x04 0x39) into standard BT 5.0 Extended Scan commands (0x2041 + 0x2042) so
+  // WCN7860 never sees legacy scan commands after Extended Advertising is active, respects
+  // Num_HCI_Command_Packets == 1, and enables hardware periodic duplicate filtering for passive
+  // background scans (falling back transparently to Filter_Duplicates = 1 if rejected).
+  static constexpr uint16_t kPassiveDupDuration = 0x00f0u;  // 2.40 s (units of 10 ms)
+  static constexpr uint16_t kPassiveDupPeriod = 0x0002u;    // 2.56 s (units of 1.28 s; Duration < Period)
+  static constexpr uint16_t kActiveDupDuration = 0x0078u;   // 1.20 s (units of 10 ms)
+  static constexpr uint16_t kActiveDupPeriod = 0x0001u;     // 1.28 s (units of 1.28 s; Duration < Period)
+  static constexpr size_t kAdvDedupCap = 64u;
+  static constexpr uint64_t kAdvDedupRefreshMs = 15000u;    // periodic liveness refresh for unchanged beacons
+  static constexpr uint8_t kAdvDedupMaxSuppress = 8u;       // fallback refresh cap when caller passes nowMs == 0
+  static constexpr int kAdvDedupRssiDelta = 8;              // pass immediately on >= 8 dBm proximity jump
+  static constexpr size_t kMaxAdvEventBytes = 258u;         // 1 (H4) + 2 (HCI event hdr) + 255 (max plen)
+
   enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable };
   ScanTrans scanTrans = ScanTrans::Idle;
   bool leScanActive = false;
+  bool scanActivePassive = false;
+  bool scanActivePeriodic = false;
+  bool scanTriedPeriodic = false;
+  bool extPeriodicDupUnsupported = false;
+  uint8_t lastExtScanType = 0;
+  uint8_t scanTargetScanType = 0;
+  uint8_t scanTargetReqDup = 0;
+  bool scanTargetHasParams = false;
+  uint8_t activeScanParams[8] = {};
+  uint8_t activeScanReqDup = 0;
   uint16_t pendingScanOpcode = 0;  // a standard scan command on the wire, not a translated one
   bool scanHeld = false;           // the next scan command waits in txBuf for that one's answer
   bool pendingScanEnable = false;
@@ -137,6 +159,37 @@ struct ErhaiBtHciShim {
   size_t scanFlushPos = 0;
   size_t scanFlushLen = 0;
   uint64_t scanTranslated = 0;
+  uint64_t scanDupUpgraded = 0;
+  uint64_t scanCoalesced = 0;
+  uint64_t scanPeriodicFallbacks = 0;
+
+  struct AdvDedupEntry {
+    uint64_t dataHash = 0;
+    uint64_t lastPassMs = 0;
+    uint32_t lastSeenSeq = 0;
+    uint16_t eventType = 0;
+    uint8_t addr[6] = {};
+    uint8_t addrType = 0;
+    uint8_t dataLen = 0;
+    int8_t lastRssi = 127;
+    uint8_t suppressed = 0;
+    bool valid = false;
+  };
+  AdvDedupEntry advDedup[kAdvDedupCap] = {};
+  uint32_t advDedupSeq = 0;
+  uint8_t advHold[kMaxAdvEventBytes] = {};
+  size_t advHoldLen = 0;
+  uint8_t advFlush[kMaxAdvEventBytes] = {};
+  size_t advFlushPos = 0;
+  size_t advFlushLen = 0;
+  uint64_t advReportsFiltered = 0;
+  uint64_t advReportsPassed = 0;
+
+  void clearAdvDedup()
+  {
+    for (size_t i = 0; i < kAdvDedupCap; ++i) advDedup[i].valid = false;
+    advDedupSeq = 0;
+  }
 
   // Discards client-scoped TX partial state and queued synthetic replies on /dev/cu.BLTH close
   // while keeping rxFramer synchronized with the controller's continuous UART byte stream.
@@ -149,6 +202,8 @@ struct ErhaiBtHciShim {
     for (size_t i = 0; i < advRandHoldLen; ++i) (void)filterRxByte(rxFramer, advRandHold[i]);
     for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i], this);
     for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
+    for (size_t i = advFlushPos; i < advFlushLen; ++i) (void)filterRxByte(rxFramer, advFlush[i], this);
+    for (size_t i = 0; i < advHoldLen; ++i) (void)filterRxByte(rxFramer, advHold[i]);
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
@@ -156,6 +211,7 @@ struct ErhaiBtHciShim {
     rxHead = 0;
     rxLen = 0;
     scanTrans = ScanTrans::Idle;
+    scanTriedPeriodic = false;
     synthTxLen = 0;
     scanHoldLen = 0;
     scanFlushPos = 0;
@@ -165,6 +221,10 @@ struct ErhaiBtHciShim {
     advRandHoldLen = 0;
     advRandFlushPos = 0;
     advRandFlushLen = 0;
+    advHoldLen = 0;
+    advFlushPos = 0;
+    advFlushLen = 0;
+    clearAdvDedup();
     pendingSetRandHead = 0;
     pendingSetRandCount = 0;
     pendingRemoveHead = 0;
@@ -197,11 +257,25 @@ struct ErhaiBtHciShim {
     leHandleCount = 0;
     scanTrans = ScanTrans::Idle;
     leScanActive = false;
+    scanActivePassive = false;
+    scanActivePeriodic = false;
+    scanTriedPeriodic = false;
+    extPeriodicDupUnsupported = false;
+    lastExtScanType = 0;
+    scanTargetScanType = 0;
+    scanTargetReqDup = 0;
+    scanTargetHasParams = false;
+    activeScanReqDup = 0;
+    for (size_t i = 0; i < sizeof(activeScanParams); ++i) activeScanParams[i] = 0;
     pendingScanOpcode = 0;
     synthTxLen = 0;
     scanHoldLen = 0;
     scanFlushPos = 0;
     scanFlushLen = 0;
+    advHoldLen = 0;
+    advFlushPos = 0;
+    advFlushLen = 0;
+    clearAdvDedup();
   }
 
   void resetController()
@@ -266,7 +340,7 @@ struct ErhaiBtHciShim {
   }
   bool hasDrainableRx() const
   {
-    return scanFlushLen != 0 || advRandFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
+    return scanFlushLen != 0 || advRandFlushLen != 0 || advFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
   }
   bool hasReadyWork() const { return hasTxWork() || hasDrainableRx(); }
   size_t rxAvailable() const { return rxLen; }
@@ -403,6 +477,7 @@ struct ErhaiBtHciShim {
       stripRandomOwnAddr(params[5], hasRandomAddress());
     } else if (opcode == 0x200bu && plen == 7u) {
       stripRandomOwnAddr(params[5], hasRandomAddress());
+      lastExtScanType = params[0] ? 1u : 0u;
     } else if (opcode == 0x200cu && plen == 2u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 1u) params[1] = 1u;
@@ -426,9 +501,12 @@ struct ErhaiBtHciShim {
       }
     } else if (opcode == 0x2041u && plen >= 3u) {
       stripRandomOwnAddr(params[0], hasRandomAddress());
+      if (plen >= 4u && (params[2] & 0x05u) != 0u) lastExtScanType = params[3] ? 1u : 0u;
     } else if (opcode == 0x2042u && plen == 6u) {
       if (params[0] > 1u) params[0] = 1u;
-      if (params[1] > 2u) params[1] = 1u;
+      const uint16_t period = uint16_t(params[4]) | (uint16_t(params[5]) << 8);
+      // Core Spec Vol 4 Part E 7.8.65: Filter_Duplicates = 2 requires Period != 0.
+      if (params[1] > 2u || (params[1] == 2u && period == 0u)) params[1] = 1u;
     } else if (opcode == 0x2043u && plen >= 10u) {
       stripRandomOwnAddr(params[1], hasRandomAddress());
     }
@@ -533,7 +611,12 @@ struct ErhaiBtHciShim {
       if (self && f.hdr[1] == 0x0eu && f.total >= 7u) {
         const uint16_t ccOp = uint16_t(f.hdr[4]) | (uint16_t(f.hdr[5]) << 8);
         if (self->pendingScanOpcode && ccOp == self->pendingScanOpcode) {
-          if (b == 0x00u) self->leScanActive = self->pendingScanEnable;
+          if (b == 0x00u) {
+            self->leScanActive = self->pendingScanEnable;
+            self->scanActivePeriodic = false;
+            self->scanActivePassive = self->leScanActive && (self->lastExtScanType == 0u);
+            self->clearAdvDedup();
+          }
           self->pendingScanOpcode = 0;
         } else if (ccOp == 0x2005u) {
           self->onSetRandomAddressComplete(b);
@@ -647,18 +730,71 @@ struct ErhaiBtHciShim {
     return b;
   }
 
-  static void buildExtScanEnable(uint8_t out[10], uint8_t enable, uint8_t filterDup)
+  static void buildExtScanEnable(uint8_t out[10], uint8_t enable, uint8_t filterDup,
+                                 uint16_t duration = 0u, uint16_t period = 0u)
   {
     out[0] = 0x01u;
     out[1] = 0x42u;
     out[2] = 0x20u;
     out[3] = 0x06u;
     out[4] = enable ? 0x01u : 0x00u;
-    out[5] = enable ? (filterDup > 2u ? 1u : filterDup) : 0x00u;
-    out[6] = 0x00u;
-    out[7] = 0x00u;
-    out[8] = 0x00u;
-    out[9] = 0x00u;
+    if (!enable) {
+      out[5] = 0x00u;
+      out[6] = 0x00u;
+      out[7] = 0x00u;
+      out[8] = 0x00u;
+      out[9] = 0x00u;
+      return;
+    }
+    const bool periodicOk = (period != 0u) && (duration != 0u) &&
+                            (uint32_t(duration) * 10u < uint32_t(period) * 1280u);
+    if (periodicOk) {
+      out[5] = filterDup > 2u ? 2u : filterDup;
+      out[6] = uint8_t(duration & 0xffu);
+      out[7] = uint8_t((duration >> 8) & 0xffu);
+      out[8] = uint8_t(period & 0xffu);
+      out[9] = uint8_t((period >> 8) & 0xffu);
+    } else {
+      // BT Core Spec Vol 4 Part E 7.8.65: continuous scan (Period == 0) forbids Filter_Duplicates == 2.
+      out[5] = (filterDup == 0u) ? 0x00u : 0x01u;
+      out[6] = 0x00u;
+      out[7] = 0x00u;
+      out[8] = 0x00u;
+      out[9] = 0x00u;
+    }
+  }
+
+  void buildTargetScanEnable(uint8_t out[10])
+  {
+    scanTriedPeriodic = false;
+    if (!scanTargetEnable) {
+      buildExtScanEnable(out, 0u, 0u);
+      return;
+    }
+    const bool passive = (scanTargetScanType == 0u);
+    // Passive background scans request filterDup == 0 (expecting Apple/Broadcom HW APCF rules)
+    // or filterDup == 2 (periodic reset). Enable BT 5.0 controller-side periodic duplicate filtering
+    // so WCN7860 drops repeated beacons before UART while refreshing every 2.56 s for payload changes.
+    if (passive && scanTargetFilterDup != 1u) {
+      ++scanDupUpgraded;
+      if (!extPeriodicDupUnsupported) {
+        scanTriedPeriodic = true;
+        buildExtScanEnable(out, 1u, 2u, kPassiveDupDuration, kPassiveDupPeriod);
+      } else {
+        buildExtScanEnable(out, 1u, 1u);
+      }
+      return;
+    }
+    if (!passive && scanTargetFilterDup == 2u) {
+      if (!extPeriodicDupUnsupported) {
+        scanTriedPeriodic = true;
+        buildExtScanEnable(out, 1u, 2u, kActiveDupDuration, kActiveDupPeriod);
+      } else {
+        buildExtScanEnable(out, 1u, 1u);
+      }
+      return;
+    }
+    buildExtScanEnable(out, 1u, scanTargetFilterDup);
   }
 
   uint16_t expectedScanOpcode() const
@@ -679,6 +815,7 @@ struct ErhaiBtHciShim {
                            uint8_t(scanReplyOpcode >> 8), status, 0x04u, scanReplySub2};
     (void)enqueueRx(ev, srs ? 9u : 7u);
     scanTrans = ScanTrans::Idle;
+    scanTriedPeriodic = false;
   }
 
   void onScanTransComplete(uint8_t ncmd, uint8_t status)
@@ -689,27 +826,58 @@ struct ErhaiBtHciShim {
         return;
       }
       leScanActive = false;
+      scanActivePassive = false;
+      scanActivePeriodic = false;
       scanTrans = ScanTrans::WaitParams;
       stageSynthTx(scanParamsCmd, sizeof(scanParamsCmd));
     } else if (scanTrans == ScanTrans::WaitParams) {
       if (status != 0x00u) {
         leScanActive = false;
+        scanActivePassive = false;
+        scanActivePeriodic = false;
         completeScanReply(ncmd, status);
       } else {
         uint8_t enCmd[10];
-        buildExtScanEnable(enCmd, 1u, scanTargetFilterDup);
+        buildTargetScanEnable(enCmd);
         scanTrans = ScanTrans::WaitFinalEnable;
         stageSynthTx(enCmd, sizeof(enCmd));
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
-      if (status == 0x00u) leScanActive = (scanTargetEnable != 0u);
+      if (status != 0x00u && scanTriedPeriodic) {
+        // Controller rejected BT 5.0 periodic duplicate reset; fall back cleanly to Filter_Duplicates = 1.
+        extPeriodicDupUnsupported = true;
+        scanTriedPeriodic = false;
+        ++scanPeriodicFallbacks;
+        uint8_t fallbackCmd[10];
+        buildExtScanEnable(fallbackCmd, 1u, 1u);
+        stageSynthTx(fallbackCmd, sizeof(fallbackCmd));
+        return;
+      }
+      if (status == 0x00u) {
+        leScanActive = (scanTargetEnable != 0u);
+        if (leScanActive) {
+          scanActivePassive = (scanTargetScanType == 0u);
+          scanActivePeriodic = scanTriedPeriodic;
+          if (scanTargetHasParams) {
+            for (size_t i = 0; i < sizeof(activeScanParams); ++i) activeScanParams[i] = scanParamsCmd[4u + i];
+            activeScanReqDup = scanTargetReqDup;
+          }
+          clearAdvDedup();
+        } else {
+          scanActivePassive = false;
+          scanActivePeriodic = false;
+          clearAdvDedup();
+        }
+      }
       completeScanReply(ncmd, status);
     }
   }
 
   void sendFinalScanEnable(uint8_t enable, uint8_t filterDup)
   {
-    buildExtScanEnable(txBuf, enable, filterDup);
+    scanTargetEnable = enable ? 1u : 0u;
+    scanTargetFilterDup = filterDup;
+    buildTargetScanEnable(txBuf);
     txHave = 10u;
     txNeed = 10u;
     txReady = true;
@@ -723,6 +891,9 @@ struct ErhaiBtHciShim {
   {
     scanReplyOpcode = 0xfe29u;
     scanTargetEnable = params[0] ? 1u : 0u;
+    scanTargetScanType = lastExtScanType;
+    scanTargetReqDup = params[2];
+    scanTargetHasParams = false;
     ++scanTranslated;
     ++vscCount;
     sendFinalScanEnable(scanTargetEnable, params[2]);
@@ -731,11 +902,12 @@ struct ErhaiBtHciShim {
   // Translates SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01, plen=11) and
   // _SRS_LESetScanEnableWithParametersMultiCore (0xfdd0 sub 0x04 0x39, plen>=20)
   // into standard BT 5.0 Extended Scan commands (0x2041 + 0x2042).
-  void startSrsScanTranslation(uint8_t sub2, uint8_t enable, uint8_t filterDup, uint8_t scanType,
-                               uint8_t oat, uint8_t filterPolicy, uint16_t interval, uint16_t window)
+  // Returns 1 when a controller command is staged in txBuf, 2 when coalesced locally, 0 on rxBuf backpressure.
+  int startSrsScanTranslation(uint8_t sub2, uint8_t enable, uint8_t filterDup, uint8_t scanType,
+                              uint8_t oat, uint8_t filterPolicy, uint16_t interval, uint16_t window)
   {
     enable = enable ? 1u : 0u;
-    filterDup = filterDup > 2u ? 1u : filterDup;
+    const uint8_t reqDup = filterDup > 2u ? 1u : filterDup;
     scanType = scanType ? 1u : 0u;
     stripRandomOwnAddr(oat, hasRandomAddress());
     filterPolicy = uint8_t(filterPolicy & 0x03u);
@@ -745,30 +917,52 @@ struct ErhaiBtHciShim {
     if (window < 0x0004u) window = 0x0010u;
     if (window > interval) window = interval;
 
+    if (enable) {
+      const uint8_t wantParams[8] = {
+          oat, filterPolicy, 0x01u, scanType,
+          uint8_t(interval & 0xffu), uint8_t((interval >> 8) & 0xffu),
+          uint8_t(window & 0xffu), uint8_t((window >> 8) & 0xffu),
+      };
+      // bluetoothd re-issues identical passive scan parameters every ~20 s. When WCN7860 is already
+      // running that exact passive scan with hardware periodic duplicate reset (every 2.56 s), answer
+      // locally instead of tearing down the scan and flushing the controller's duplicate cache.
+      if (leScanActive && scanActivePassive && scanActivePeriodic && scanType == 0u && reqDup == activeScanReqDup) {
+        bool same = true;
+        for (size_t i = 0; i < sizeof(wantParams); ++i)
+          if (wantParams[i] != activeScanParams[i]) same = false;
+        if (same) {
+          const uint8_t ev[9] = {0x04u, 0x0eu, 0x06u, 0x01u, 0xd0u, 0xfdu, 0x00u, 0x04u, sub2};
+          if (!enqueueRx(ev, sizeof(ev))) return 0;
+          txHave = 0;
+          txNeed = 0;
+          ++scanTranslated;
+          ++scanCoalesced;
+          ++vscCount;
+          return 2;
+        }
+      }
+      scanParamsCmd[0] = 0x01u;
+      scanParamsCmd[1] = 0x41u;
+      scanParamsCmd[2] = 0x20u;
+      scanParamsCmd[3] = 0x08u;
+      for (size_t i = 0; i < sizeof(wantParams); ++i) scanParamsCmd[4u + i] = wantParams[i];
+      lastExtScanType = scanType;
+    }
+
     scanReplyOpcode = 0xfdd0u;
     scanReplySub2 = sub2;
     scanTargetEnable = enable;
-    scanTargetFilterDup = filterDup;
+    scanTargetFilterDup = reqDup;
+    scanTargetScanType = scanType;
+    scanTargetReqDup = reqDup;
+    scanTargetHasParams = (enable != 0u);
     ++scanTranslated;
     ++vscCount;
 
     if (!enable) {
       sendFinalScanEnable(0u, 0u);
-      return;
+      return 1;
     }
-
-    scanParamsCmd[0] = 0x01u;
-    scanParamsCmd[1] = 0x41u;
-    scanParamsCmd[2] = 0x20u;
-    scanParamsCmd[3] = 0x08u;
-    scanParamsCmd[4] = oat;
-    scanParamsCmd[5] = filterPolicy;
-    scanParamsCmd[6] = 0x01u;  // LE 1M PHY
-    scanParamsCmd[7] = scanType;
-    scanParamsCmd[8] = uint8_t(interval & 0xffu);
-    scanParamsCmd[9] = uint8_t((interval >> 8) & 0xffu);
-    scanParamsCmd[10] = uint8_t(window & 0xffu);
-    scanParamsCmd[11] = uint8_t((window >> 8) & 0xffu);
 
     if (leScanActive) {
       buildExtScanEnable(txBuf, 0u, 0u);
@@ -783,6 +977,7 @@ struct ErhaiBtHciShim {
       txReady = true;
       scanTrans = ScanTrans::WaitParams;
     }
+    return 1;
   }
 
   // LE Set (Extended) Scan Parameters and Enable: Bluetooth Core Vol 4 Part E 7.8.10, 7.8.11, 7.8.64, 7.8.65.
@@ -797,25 +992,127 @@ struct ErhaiBtHciShim {
     return (opcode == 0x200cu && plen == 2u) || (opcode == 0x2042u && plen == 6u);
   }
 
-  void translateSrsScan(const uint8_t *params, uint8_t plen)
+  int translateSrsScan(const uint8_t *params, uint8_t plen)
   {
     if (params[1] == 0x01u) {
       const uint16_t interval = uint16_t(params[7]) | (uint16_t(params[8]) << 8);
       const uint16_t window = uint16_t(params[9]) | (uint16_t(params[10]) << 8);
-      startSrsScanTranslation(0x01u, params[2], params[3], params[4], params[5], params[6], interval, window);
+      return startSrsScanTranslation(0x01u, params[2], params[3], params[4], params[5], params[6], interval, window);
     } else {
       // MultiCore wire layout: [0..1]=04 39, [3]=dup_filter, [9]=core0_en, [13]=priority,
       // [16]=own_addr_type, [17]=filter_policy, [18]=scanning_phys, [19]=0,
       // [20]=scan_type, [21..22]=interval, [23..24]=window, [25]=flags (when scanning_phys != 0).
       const bool core0On = (params[9] != 0u) && (params[18] != 0u) && (plen >= 26u);
       if (!core0On) {
-        startSrsScanTranslation(0x39u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        return startSrsScanTranslation(0x39u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
       } else {
         const uint16_t interval = uint16_t(params[21]) | (uint16_t(params[22]) << 8);
         const uint16_t window = uint16_t(params[23]) | (uint16_t(params[24]) << 8);
-        startSrsScanTranslation(0x39u, 1u, params[3], params[20], params[16], params[17], interval, window);
+        return startSrsScanTranslation(0x39u, 1u, params[3], params[20], params[16], params[17], interval, window);
       }
     }
+  }
+
+  // Payload-exact kernel dedup for passive background BLE Advertising Reports (0x3e/0x02 and 0x3e/0x0d).
+  // Never drops: active scans, directed ADVs, incomplete/multi-report frames, new devices, any 1-bit
+  // payload change (AirDrop/AirPods/Continuity/HID), RSSI jumps >= 8 dBm, or 15 s liveness refreshes.
+  bool shouldDropPassiveAdv(const uint8_t *ev, size_t len, uint64_t nowMs)
+  {
+    if (!scanActivePassive || len < 6u || ev[0] != 0x04u || ev[1] != 0x3eu || ev[4] != 0x01u) return false;
+    uint16_t eventType = 0;
+    uint8_t addrType = 0;
+    const uint8_t *addr = nullptr;
+    const uint8_t *data = nullptr;
+    uint8_t dataLen = 0;
+    uint8_t sid = 0;
+    int8_t rssi = 127;
+
+    if (ev[3] == 0x0du) {
+      if (len < 29u) return false;
+      dataLen = ev[28];
+      if (29u + size_t(dataLen) != len) return false;
+      eventType = uint16_t(ev[5]) | (uint16_t(ev[6]) << 8);
+      // Never suppress directed advertisements (bit 2) or incomplete/truncated extended reports (bits 5..6 != 0).
+      if ((eventType & 0x0004u) != 0u || (eventType & 0x0060u) != 0u) return false;
+      addrType = ev[7];
+      addr = ev + 8u;
+      sid = ev[16];
+      rssi = int8_t(ev[18]);
+      data = ev + 29u;
+    } else if (ev[3] == 0x02u) {
+      if (len < 15u) return false;
+      dataLen = ev[13];
+      if (15u + size_t(dataLen) != len) return false;
+      // Never suppress ADV_DIRECT_IND (0x01) reconnect advertisements.
+      if (ev[5] == 0x01u) return false;
+      eventType = uint16_t(0x8000u | ev[5]);
+      addrType = ev[6];
+      addr = ev + 7u;
+      rssi = int8_t(ev[14u + dataLen]);
+      data = ev + 14u;
+    } else {
+      return false;
+    }
+
+    uint64_t hash = 14695981039346656037ull;
+    hash = (hash ^ sid) * 1099511628211ull;
+    for (uint8_t i = 0; i < dataLen; ++i) hash = (hash ^ data[i]) * 1099511628211ull;
+
+    size_t freeIdx = kAdvDedupCap;
+    size_t lruIdx = 0u;
+    uint32_t lruSeq = 0xffffffffu;
+    for (size_t i = 0; i < kAdvDedupCap; ++i) {
+      AdvDedupEntry &e = advDedup[i];
+      if (!e.valid) {
+        if (freeIdx == kAdvDedupCap) freeIdx = i;
+        continue;
+      }
+      if (e.lastSeenSeq < lruSeq) {
+        lruSeq = e.lastSeenSeq;
+        lruIdx = i;
+      }
+      if (e.eventType != eventType || e.addrType != addrType) continue;
+      bool addrEq = true;
+      for (size_t j = 0; j < 6u; ++j)
+        if (e.addr[j] != addr[j]) { addrEq = false; break; }
+      if (!addrEq) continue;
+
+      e.lastSeenSeq = ++advDedupSeq;
+      const bool payloadChanged = (e.dataLen != dataLen || e.dataHash != hash);
+      int rssiDiff = 0;
+      if (rssi != 127 && e.lastRssi != 127) {
+        rssiDiff = int(rssi) - int(e.lastRssi);
+        if (rssiDiff < 0) rssiDiff = -rssiDiff;
+      }
+      const bool rssiJump = (rssiDiff >= kAdvDedupRssiDelta);
+      const bool timeRefresh = (nowMs != 0u && e.lastPassMs != 0u && nowMs >= e.lastPassMs &&
+                                (nowMs - e.lastPassMs) >= kAdvDedupRefreshMs);
+      const bool countRefresh = (nowMs == 0u && e.suppressed >= kAdvDedupMaxSuppress);
+      if (payloadChanged || rssiJump || timeRefresh || countRefresh) {
+        e.dataHash = hash;
+        e.dataLen = dataLen;
+        e.lastRssi = rssi;
+        e.lastPassMs = nowMs;
+        e.suppressed = 0u;
+        return false;
+      }
+      if (e.suppressed < 255u) ++e.suppressed;
+      return true;
+    }
+
+    const size_t slot = (freeIdx < kAdvDedupCap) ? freeIdx : lruIdx;
+    AdvDedupEntry &e = advDedup[slot];
+    e.valid = true;
+    e.eventType = eventType;
+    e.addrType = addrType;
+    for (size_t j = 0; j < 6u; ++j) e.addr[j] = addr[j];
+    e.dataHash = hash;
+    e.dataLen = dataLen;
+    e.lastRssi = rssi;
+    e.lastPassMs = nowMs;
+    e.lastSeenSeq = ++advDedupSeq;
+    e.suppressed = 0u;
+    return false;
   }
 
   template <class Deliver>
@@ -865,23 +1162,48 @@ struct ErhaiBtHciShim {
   }
 
   template <class Deliver>
-  bool drainHeldRx(Deliver &&deliver)
+  bool flushAdvHeld(Deliver &&deliver)
   {
-    if (scanFlushPos < scanFlushLen && !flushScanHeld(deliver)) return false;
-    if (advRandFlushPos < advRandFlushLen && !flushAdvRandHeld(deliver)) return false;
+    while (advFlushPos < advFlushLen) {
+      uint8_t tmp[64];
+      const size_t rem = advFlushLen - advFlushPos;
+      const size_t chunk = rem < sizeof(tmp) ? rem : sizeof(tmp);
+      RxFramer trial = rxFramer;
+      trial.stopAfterFrame = false;
+      for (size_t i = 0; i < chunk; ++i) {
+        const uint8_t *q = advFlush + advFlushPos + i;
+        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
+      }
+      const size_t took = deliver(tmp, chunk);
+      for (size_t i = 0; i < took; ++i)
+        (void)filterRxByte(rxFramer, advFlush[advFlushPos + i], this);
+      advFlushPos += took;
+      if (took < chunk) return false;
+    }
+    advFlushPos = 0;
+    advFlushLen = 0;
     return true;
   }
 
   template <class Deliver>
-  size_t forwardRealRx(const uint8_t *p, size_t n, Deliver &&deliver)
+  bool drainHeldRx(Deliver &&deliver)
+  {
+    if (scanFlushPos < scanFlushLen && !flushScanHeld(deliver)) return false;
+    if (advRandFlushPos < advRandFlushLen && !flushAdvRandHeld(deliver)) return false;
+    if (advFlushPos < advFlushLen && !flushAdvHeld(deliver)) return false;
+    return true;
+  }
+
+  template <class Deliver>
+  size_t forwardRealRx(const uint8_t *p, size_t n, Deliver &&deliver, uint64_t nowMs = 0u)
   {
     if (!drainHeldRx(deliver)) return 0;
     size_t totalAccepted = 0;
     while (totalAccepted < n) {
       if (!drainHeldRx(deliver)) break;
-      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0) break;
+      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0 && advHoldLen == 0) break;
 
-      if (advRandTrans != AdvRandTrans::Idle && rxFramer.pos == 0 &&
+      if (advRandTrans != AdvRandTrans::Idle && rxFramer.pos == 0 && advHoldLen == 0 &&
           (advRandHoldLen > 0 || p[totalAccepted] == 0x04u)) {
         const uint8_t b = p[totalAccepted++];
         advRandHold[advRandHoldLen++] = b;
@@ -978,7 +1300,7 @@ struct ErhaiBtHciShim {
         continue;
       }
 
-      if (scanTrans != ScanTrans::Idle && rxFramer.pos == 0 &&
+      if (scanTrans != ScanTrans::Idle && rxFramer.pos == 0 && advHoldLen == 0 &&
           (scanHoldLen > 0 || p[totalAccepted] == 0x04u)) {
         const uint8_t b = p[totalAccepted++];
         scanHold[scanHoldLen++] = b;
@@ -1010,6 +1332,43 @@ struct ErhaiBtHciShim {
         continue;
       }
 
+      if (rxFramer.pos == 0 &&
+          (advHoldLen > 0 ||
+           (scanActivePassive && scanTrans == ScanTrans::Idle && advRandTrans == AdvRandTrans::Idle &&
+            p[totalAccepted] == 0x04u))) {
+        const uint8_t b = p[totalAccepted++];
+        advHold[advHoldLen++] = b;
+        bool mismatch = false;
+        if (advHoldLen == 2u && advHold[1] != 0x3eu) {
+          mismatch = true;
+        } else if (advHoldLen == 3u && advHold[2] < 2u) {
+          mismatch = true;
+        } else if (advHoldLen == 4u && advHold[3] != 0x02u && advHold[3] != 0x0du) {
+          mismatch = true;
+        }
+        const size_t expectLen = (advHoldLen >= 3u) ? (3u + size_t(advHold[2])) : kMaxAdvEventBytes;
+        if (mismatch) {
+          for (size_t i = 0; i < advHoldLen; ++i) advFlush[i] = advHold[i];
+          advFlushPos = 0;
+          advFlushLen = advHoldLen;
+          advHoldLen = 0;
+          if (!flushAdvHeld(deliver)) break;
+        } else if (advHoldLen >= 4u && advHoldLen == expectLen) {
+          if (shouldDropPassiveAdv(advHold, advHoldLen, nowMs)) {
+            advHoldLen = 0;
+            ++advReportsFiltered;
+          } else {
+            ++advReportsPassed;
+            for (size_t i = 0; i < advHoldLen; ++i) advFlush[i] = advHold[i];
+            advFlushPos = 0;
+            advFlushLen = advHoldLen;
+            advHoldLen = 0;
+            if (!flushAdvHeld(deliver)) break;
+          }
+        }
+        continue;
+      }
+
       uint8_t tmp[256];
       const size_t rem = n - totalAccepted;
       const size_t limit = rem < sizeof(tmp) ? rem : sizeof(tmp);
@@ -1026,7 +1385,8 @@ struct ErhaiBtHciShim {
         tmp[i] = filterRxByte(trial, q[0], nullptr, next);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
-            (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
+            (advRandTrans != AdvRandTrans::Idle && trial.pos == 0) ||
+            (scanActivePassive && trial.pos == 0)) {
           chunk = i + 1u;
           break;
         }
@@ -1260,8 +1620,7 @@ struct ErhaiBtHciShim {
           return 0;
         }
         if (srsScan) {
-          translateSrsScan(txBuf + 4, txBuf[3]);
-          return 1;
+          return translateSrsScan(txBuf + 4, txBuf[3]);
         }
         if (bcmScan) {
           startBcmScanTranslation(txBuf + 4);

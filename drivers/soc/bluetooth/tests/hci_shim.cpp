@@ -1574,6 +1574,312 @@ static void testExtAdvSetRandDeferredReplay()
   toCtrl.clear();
 }
 
+static std::vector<uint8_t> makeExtAdvReport(uint16_t eventType, uint8_t addrType,
+                                             const uint8_t addr[6], int8_t rssi,
+                                             const std::vector<uint8_t> &payload, uint8_t sid = 0xffu)
+{
+  std::vector<uint8_t> ev;
+  const uint8_t plen = uint8_t(26u + payload.size());
+  ev.reserve(3u + plen);
+  ev.push_back(0x04u);
+  ev.push_back(0x3eu);
+  ev.push_back(plen);
+  ev.push_back(0x0du);                                // LE Extended Advertising Report
+  ev.push_back(0x01u);                                // Num_Reports = 1
+  ev.push_back(uint8_t(eventType & 0xffu));
+  ev.push_back(uint8_t((eventType >> 8) & 0xffu));
+  ev.push_back(addrType);
+  ev.insert(ev.end(), addr, addr + 6);
+  ev.push_back(0x01u);                                // Primary_PHY = 1M
+  ev.push_back(0x00u);                                // Secondary_PHY = none
+  ev.push_back(sid);                                  // Advertising_SID
+  ev.push_back(0x7fu);                                // Tx_Power = unavailable
+  ev.push_back(uint8_t(rssi));                        // RSSI
+  ev.push_back(0x00u); ev.push_back(0x00u);           // Periodic_Advertising_Interval = 0
+  ev.push_back(0x00u);                                // Direct_Address_Type
+  for (int i = 0; i < 6; ++i) ev.push_back(0x00u);    // Direct_Address
+  ev.push_back(uint8_t(payload.size()));              // Data_Length
+  ev.insert(ev.end(), payload.begin(), payload.end());
+  return ev;
+}
+
+static std::vector<uint8_t> makeLegacyAdvReport(uint8_t eventType, uint8_t addrType,
+                                                const uint8_t addr[6], int8_t rssi,
+                                                const std::vector<uint8_t> &payload)
+{
+  std::vector<uint8_t> ev;
+  const uint8_t plen = uint8_t(12u + payload.size());
+  ev.reserve(3u + plen);
+  ev.push_back(0x04u);
+  ev.push_back(0x3eu);
+  ev.push_back(plen);
+  ev.push_back(0x02u);                                // Legacy LE Advertising Report
+  ev.push_back(0x01u);                                // Num_Reports = 1
+  ev.push_back(eventType);
+  ev.push_back(addrType);
+  ev.insert(ev.end(), addr, addr + 6);
+  ev.push_back(uint8_t(payload.size()));
+  ev.insert(ev.end(), payload.begin(), payload.end());
+  ev.push_back(uint8_t(rssi));
+  return ev;
+}
+
+static void testBleAdvFilteringAndPeriodicDuplicateReset()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  const uint8_t cc2041Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
+  const uint8_t cc2042Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x00};
+  const uint8_t cc2042Err[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x12};
+
+  // 1. Direct 0x2042: spec-illegal Filter_Duplicates=2 with Period=0 is clamped to 1,
+  //    while Period!=0 preserves Filter_Duplicates=2.
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0xf0, 0x00, 0x02, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0xf0, 0x00, 0x02, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.resetController();
+
+  // 2. Passive SRS 0xfdd0 04 01 with filterDup=0 upgrades to BT 5.0 periodic duplicate reset
+  //    (Filter_Duplicates=2, Duration=0x00f0 [2.40 s], Period=0x0002 [2.56 s]).
+  const uint8_t srsPassiveZero[15] = {
+      0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x01, 0x30, 0x00,
+  };
+  txIn.push(srsPassiveZero, sizeof(srsPassiveZero));
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x41u);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0xf0, 0x00, 0x02, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) { toHost.insert(toHost.end(), p, p + n); return n; });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x01}));
+  assert(shim.leScanActive && shim.scanActivePassive && shim.scanActivePeriodic);
+  assert(shim.scanDupUpgraded == 1u && shim.scanPeriodicFallbacks == 0u);
+  toHost.clear();
+
+  // 3. Identical passive SRS refresh every ~20 s is coalesced locally without wiping controller cache.
+  txIn.push(srsPassiveZero, sizeof(srsPassiveZero));
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x01}));
+  assert(shim.scanCoalesced == 1u);
+  toHost.clear();
+
+  // 4. Kernel-shim passive ADV dedup: exact duplicates dropped, 1-bit payload changes / RSSI jumps /
+  //    directed ADVs / incomplete ADVs / multi-reports / 15 s liveness refreshes all pass immediately.
+  const uint8_t addrA[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+  const uint8_t addrB[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+  const std::vector<uint8_t> appleIdle = {0x07, 0xff, 0x4c, 0x00, 0x10, 0x05, 0x01, 0x18};
+  const std::vector<uint8_t> appleAirDrop = {0x07, 0xff, 0x4c, 0x00, 0x05, 0x05, 0x01, 0x18};  // 1-byte type change
+
+  auto feedAdv = [&](const std::vector<uint8_t> &pkt, uint64_t nowMs, bool byteByByte = false) {
+    std::vector<uint8_t> out;
+    if (!byteByByte) {
+      size_t off = 0;
+      while (off < pkt.size()) {
+        const size_t took = shim.forwardRealRx(pkt.data() + off, pkt.size() - off,
+            [&](const uint8_t *p, size_t n) { out.insert(out.end(), p, p + n); return n; }, nowMs);
+        assert(took > 0u);
+        off += took;
+      }
+    } else {
+      for (size_t i = 0; i < pkt.size(); ++i) {
+        size_t took = shim.forwardRealRx(pkt.data() + i, 1u,
+            [&](const uint8_t *p, size_t n) -> size_t {
+              if (!n) return 0;
+              out.push_back(p[0]);
+              return 1u;  // 1-byte backpressure
+            }, nowMs);
+        assert(took == 1u);
+        while (shim.hasDrainableRx()) {
+          (void)shim.drainHeldRx([&](const uint8_t *p, size_t n) -> size_t {
+            if (!n) return 0;
+            out.push_back(p[0]);
+            return 1u;
+          });
+        }
+      }
+    }
+    return out;
+  };
+
+  const auto advA1 = makeExtAdvReport(0x0013u, 0x01u, addrA, -70, appleIdle);
+  const auto advA1SmallRssi = makeExtAdvReport(0x0013u, 0x01u, addrA, -66, appleIdle);  // |delta| = 4 < 8
+  const auto advA1BigRssi = makeExtAdvReport(0x0013u, 0x01u, addrA, -58, appleIdle);    // |delta| = 12 >= 8
+  const auto advAAirDrop = makeExtAdvReport(0x0013u, 0x01u, addrA, -58, appleAirDrop);
+  const auto advADirected = makeExtAdvReport(0x0015u, 0x01u, addrA, -60, appleIdle);    // bit 2 directed
+  const auto advAIncomplete = makeExtAdvReport(0x0033u, 0x01u, addrA, -60, appleIdle);  // bits 5..6 incomplete
+  const auto advB = makeExtAdvReport(0x0013u, 0x01u, addrB, -75, appleIdle);
+
+  assert(feedAdv(advA1, 1000u, true) == advA1);                     // new device -> pass immediately
+  assert(feedAdv(advA1, 2000u).empty());                            // exact duplicate -> dropped
+  assert(feedAdv(advA1SmallRssi, 3000u, true).empty());             // minor RSSI jitter -> dropped
+  assert(feedAdv(advB, 3100u) == advB);                             // distinct device -> pass immediately
+  assert(feedAdv(advB, 4000u).empty());                             // device B duplicate -> dropped
+  assert(feedAdv(advA1BigRssi, 4500u) == advA1BigRssi);             // >= 8 dBm proximity jump -> pass immediately
+  assert(feedAdv(advAAirDrop, 4600u) == advAAirDrop);               // payload changed -> pass immediately
+  assert(feedAdv(advAAirDrop, 5000u).empty());                      // unchanged AirDrop -> dropped
+  assert(feedAdv(advAAirDrop, 20000u) == advAAirDrop);              // 15 s TTL refresh -> pass
+  assert(feedAdv(advADirected, 20100u) == advADirected);            // directed ADV -> always pass
+  assert(feedAdv(advADirected, 20200u) == advADirected);            // repeated directed ADV -> never dropped
+  assert(feedAdv(advAIncomplete, 20300u) == advAIncomplete);        // incomplete ext ADV -> never dropped
+  assert(feedAdv(advAIncomplete, 20400u) == advAIncomplete);
+
+  // Legacy 0x3e/0x02 ADV dedup + ADV_DIRECT_IND bypass.
+  const auto legA = makeLegacyAdvReport(0x00u, 0x01u, addrA, -68, appleIdle);
+  const auto legADirect = makeLegacyAdvReport(0x01u, 0x01u, addrA, -68, appleIdle);
+  assert(feedAdv(legA, 21000u) == legA);
+  assert(feedAdv(legA, 22000u).empty());
+  assert(feedAdv(legADirect, 22100u) == legADirect);
+  assert(feedAdv(legADirect, 22200u) == legADirect);
+  assert(shim.advReportsFiltered == 5u);
+  assert(shim.advReportsPassed >= 10u);
+
+  // Non-ADV events (Command Complete, LE Connection Complete, ACL) pass untouched while passive scan is active.
+  std::vector<uint8_t> mixed;
+  const uint8_t unrelatedCc[7] = {0x04, 0x0e, 0x04, 0x01, 0x01, 0x10, 0x00};
+  const uint8_t aclRx[9] = {0x02, 0x40, 0x20, 0x04, 0x00, 0xde, 0xad, 0xbe, 0xef};
+  mixed.insert(mixed.end(), advAAirDrop.begin(), advAAirDrop.end());  // duplicate -> dropped
+  mixed.insert(mixed.end(), unrelatedCc, unrelatedCc + sizeof(unrelatedCc));
+  mixed.insert(mixed.end(), aclRx, aclRx + sizeof(aclRx));
+  std::vector<uint8_t> mixedOut = feedAdv(mixed, 23000u, true);
+  std::vector<uint8_t> mixedExp;
+  mixedExp.insert(mixedExp.end(), unrelatedCc, unrelatedCc + sizeof(unrelatedCc));
+  mixedExp.insert(mixedExp.end(), aclRx, aclRx + sizeof(aclRx));
+  assert(mixedOut == mixedExp);
+
+  // Partial ADV in advHold interrupted by scanTrans starting must still finish cleanly without desyncing rxFramer!
+  const size_t split = 10u;
+  std::vector<uint8_t> partOut;
+  assert(shim.forwardRealRx(advAAirDrop.data(), split,
+      [&](const uint8_t *p, size_t n) { partOut.insert(partOut.end(), p, p + n); return n; }, 23500u) == split);
+  assert(shim.advHoldLen == split && partOut.empty());
+  // Start active scan reconfigure while advHold is mid-packet.
+  const uint8_t srsActiveZero[15] = {
+      0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x60, 0x00, 0x30, 0x00,
+  };
+  txIn.push(srsActiveZero, sizeof(srsActiveZero));
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x42u && toCtrl[0][4] == 0x00u);  // WaitDisable
+  toCtrl.clear();
+  // Feed rest of ADV packet followed by 0x2042(0) CC: ADV finishes and drops cleanly, CC advances ScanTrans!
+  std::vector<uint8_t> restAndCc(advAAirDrop.begin() + long(split), advAAirDrop.end());
+  restAndCc.insert(restAndCc.end(), cc2042Ok, cc2042Ok + sizeof(cc2042Ok));
+  size_t off = 0;
+  while (off < restAndCc.size()) {
+    const size_t took = shim.forwardRealRx(restAndCc.data() + off, restAndCc.size() - off,
+        [&](const uint8_t *p, size_t n) { partOut.insert(partOut.end(), p, p + n); return n; }, 23500u);
+    assert(took > 0u);
+    off += took;
+  }
+  assert(shim.advHoldLen == 0u && partOut.empty() && shim.rxFramer.pos == 0u);
+  // Active scan proceeds: 0x2041 (scanType=1) -> 0x2042 (filterDup=0 preserved for active pairing!).
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x41u && toCtrl[0][7] == 0x01u);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *, size_t n) { return n; });
+  assert(shim.leScanActive && !shim.scanActivePassive && !shim.scanActivePeriodic);
+  // During active scan, identical duplicates are NEVER dropped.
+  assert(feedAdv(advA1, 24000u) == advA1);
+  assert(feedAdv(advA1, 24100u) == advA1);
+
+  // 5. Transparent fallback when controller rejects periodic 0x2042 (status 0x12) -> retries 0x2042(1,1,0,0),
+  //    delivers status 0x00 to bluetoothd, and remembers extPeriodicDupUnsupported until HCI_Reset.
+  shim.resetController();
+  std::vector<uint8_t> mcPassiveZero(4 + 38, 0x00);
+  mcPassiveZero[0] = 0x01u; mcPassiveZero[1] = 0xd0u; mcPassiveZero[2] = 0xfdu; mcPassiveZero[3] = 38u;
+  mcPassiveZero[4 + 0] = 0x04u; mcPassiveZero[4 + 1] = 0x39u; mcPassiveZero[4 + 2] = 0x02u;
+  mcPassiveZero[4 + 3] = 0x00u;   // filter_dup = 0
+  mcPassiveZero[4 + 9] = 0x01u;   // core0_en = 1
+  mcPassiveZero[4 + 18] = 0x01u;  // 1M PHY
+  mcPassiveZero[4 + 20] = 0x00u;  // passive
+  mcPassiveZero[4 + 21] = 0xe0u; mcPassiveZero[4 + 22] = 0x01u;
+  mcPassiveZero[4 + 23] = 0x30u; mcPassiveZero[4 + 24] = 0x00u;
+  txIn.push(mcPassiveZero.data(), mcPassiveZero.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x41u);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0xf0, 0x00, 0x02, 0x00}));
+  toCtrl.clear();
+  // Controller rejects periodic 0x2042 with 0x12 -> shim immediately stages 0x2042(1, 1, 0, 0).
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.extPeriodicDupUnsupported && shim.scanPeriodicFallbacks == 1u && shim.rxAvailable() == 0u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) { toHost.insert(toHost.end(), p, p + n); return n; });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
+  assert(shim.leScanActive && shim.scanActivePassive && !shim.scanActivePeriodic);
+  toHost.clear();
+
+  // In non-periodic fallback mode, identical passive scan refresh is NOT coalesced (so controller cache refreshes).
+  txIn.push(mcPassiveZero.data(), mcPassiveZero.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x42u && toCtrl[0][4] == 0x00u);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x41u);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  // Goes directly to 0x2042(1, 1, 0, 0) without retrying periodic.
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *, size_t n) { return n; });
+
+  // 6. _BCM_OlympicLESetScanEnable (0xfe29): uses lastExtScanType learned from 0x2041.
+  shim.resetController();
+  txIn.push({0x01, 0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0xe0, 0x01, 0x30, 0x00});  // passive 0x2041
+  txIn.push({0x01, 0x29, 0xfe, 0x09, 0x43, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});  // filterDup=0
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u);
+  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0xf0, 0x00, 0x02, 0x00}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *, size_t n) { return n; });
+  assert(shim.scanActivePassive && shim.scanActivePeriodic);
+
+  // resetSession() mid-advHold keeps rxFramer synchronized for subsequent packets.
+  assert(shim.forwardRealRx(advA1.data(), 6u, [](const uint8_t *, size_t n) { return n; }, 30000u) == 6u);
+  assert(shim.advHoldLen == 6u);
+  shim.resetSession();
+  assert(shim.advHoldLen == 0u && shim.rxFramer.pos == 6u && shim.rxFramer.total == advA1.size());
+  std::vector<uint8_t> tailAndCc(advA1.begin() + 6, advA1.end());
+  tailAndCc.insert(tailAndCc.end(), unrelatedCc, unrelatedCc + sizeof(unrelatedCc));
+  assert(shim.forwardRealRx(tailAndCc.data(), tailAndCc.size(), [](const uint8_t *, size_t n) { return n; }, 30100u) ==
+         tailAndCc.size());
+  assert(shim.rxFramer.pos == 0u);
+}
+
 }  // namespace
 
 int main()
@@ -1591,6 +1897,7 @@ int main()
   testDirectScanCompletion();
   testSrsAtomicScanTranslation();
   testExtAdvSetRandDeferredReplay();
-  std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
+  testBleAdvFilteringAndPeriodicDuplicateReset();
+  std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, BLE ADV filtering & periodic dedup, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }
