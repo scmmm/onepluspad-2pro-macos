@@ -40,6 +40,7 @@
 #include "Sm8750DisplayFollow.h"
 #include "SleepScanout.h"
 #include "DpuCold.h"
+#include "ColdMmcxRuntime.h"
 #if SM8750_DPU_COMMAND_PANEL
 #include "DpuBacklight.h"
 #include "DpuCommandPanel.h"
@@ -965,24 +966,15 @@ void sleepScanoutPreSleep()
   note("sleep scanout: the display is not powered down (%s): cancel of the sleep: %#x", why, unsigned(r));
 }
 
+uint32_t gRuntimeMmcxHeld;
+
 int coldMmcxRuntime(bool dropActive, uint32_t *held)
 {
-  if (!gColdMmcx.addr) return Sm8750MmNoLevel;
-  if (int rc = sm8750_mm_lock(&gColdVotes)) return rc;
-  int rc = Sm8750MmOk;
-  *held = sm8750_mm_load(&sm8750_mm_votes[sm8750_mm_sent_index(SM8750_MM_MMCX)]);
-  if (!(sm8750_mm_load(&sm8750_mm_votes[SM8750_MM_SENT_VALID]) & (1u << SM8750_MM_MMCX))) {
-    rc = Sm8750MmNoLevel;
-  } else if (dropActive) {
-    const sm8750_rpmh_cmd c = {gColdMmcx.addr, 0, 1u};
-    if (sm8750_mm_holders(&gColdVotes, SM8750_MM_MMCX) & ~(1u << SM8750_MM_DISPLAY)) rc = Sm8750MmBusy;
-    else if (sm8750_rpmh_write_batch(kRpmhActive, &c, 1)) rc = Sm8750MmSend;
-  } else {
-    const sm8750_rpmh_cmd c = {gColdMmcx.addr, *held, 1u};
-    if (sm8750_rpmh_write_batch(kRpmhActive, &c, 1)) rc = Sm8750MmSend;
-  }
-  sm8750_mm_unlock(&gColdVotes);
-  return rc;
+  return dpu_cold_mmcx::updateRuntimeMmcx(&gColdVotes, gColdMmcx.addr, &gRuntimeMmcxHeld, dropActive, held,
+                                          [](uint32_t addr, uint32_t data) {
+                                            const sm8750_rpmh_cmd c = {addr, data, 1u};
+                                            return sm8750_rpmh_write_batch(kRpmhActive, &c, 1);
+                                          });
 }
 
 void runtimeDarkDown()
